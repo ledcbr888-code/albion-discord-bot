@@ -1,4 +1,6 @@
 'use strict';
+
+const { formatBeforeOnline } = require('./auto-battle-online-window');
 const { createHash } = require('node:crypto');
 const POLL_MS = 30000;
 const BATTLEBOARD_PUBLIC_URL = 'https://albion-battleboard-clone-1.vercel.app';
@@ -258,6 +260,7 @@ function createBattleboardIntegration(deps = {}) {
   const getGuildConfig = deps.getGuildConfig;
   const saveData = deps.saveData;
   const buildBattleReportPayload = deps.buildBattleReportPayload;
+  const onlineWindow = deps.autoBattleOnlineWindow;
   const formatFame = deps.formatFame || (value => Number(value || 0).toLocaleString());
   const onServerAvailabilityChange = typeof deps.onServerAvailabilityChange === 'function'
     ? deps.onServerAvailabilityChange : () => {};
@@ -291,7 +294,7 @@ function createBattleboardIntegration(deps = {}) {
     const cursorBattleId = String(state.eventCursor && state.eventCursor.afterBattleId || '0');
     return (Array.isArray(state.delivered) ? state.delivered : []).some(record => {
       if (!record || !/^\d+$/.test(String(record.battleId || ''))) return false;
-      if (record.status === 'below-threshold') return false;
+      if (record.status === 'below-threshold' || record.status === 'skipped-offline') return false;
       const partAttempts = Array.isArray(record.partResults) &&
         record.partResults.some(part => Number(part && part.attempts) > 0);
       const hasDeliveryProgress = record.status === 'sent' ||
@@ -556,6 +559,7 @@ function createBattleboardIntegration(deps = {}) {
         ' | ครั้งที่=' + attemptNumber
       );
       try {
+        onlineWindow?.assertEligible(detail);
         const sentMessage = await channel.send({
           ...payload,
           allowedMentions: { parse: [] },
@@ -800,6 +804,28 @@ function createBattleboardIntegration(deps = {}) {
     }
 
     const detail = detailResponse.detail;
+    if (onlineWindow) {
+      const decision = onlineWindow.classify(detail);
+      if (decision.status === 'before-online') {
+        // Do not invent successful delivery evidence or erase prior message IDs/ACKs.
+        for (const record of state.delivered.filter(row => String(row?.battleId) === battleId)) {
+          if (['sent', 'below-threshold', 'skipped-offline'].includes(record.status)) continue;
+          record.status = 'skipped-offline';
+          record.skippedAt = new Date().toISOString();
+          saveDelivery(state, record);
+          await persistDeliveryRow(serverId, record);
+        }
+        console.log(formatBeforeOnline(battleId, decision) + ' | เซิร์ฟเวอร์=' + serverId);
+        // Existing shared dedupe and cursor logic mark this ID handled/remove pending.
+        return true;
+      }
+      if (decision.status !== 'eligible') {
+        if (decision.status === 'unknown-end' && shouldLogRetry) {
+          console.warn('⏳ [Auto-Battle] ยังไม่มีเวลาจบ Battle ที่ยืนยันได้ | Battle ID=' + battleId);
+        }
+        return false;
+      }
+    }
     const detailReadyAt = new Date().toISOString();
     event.__detailReadyAt = event.__detailReadyAt || detailReadyAt;
     console.log(
@@ -954,6 +980,7 @@ function createBattleboardIntegration(deps = {}) {
         error.autoBattleStageMs = channelFetchMs;
         throw error;
       }
+      onlineWindow?.assertEligible(detail);
       const targets = [...new Set(qualifiedRoutes.map(check => check.targetGuild))];
       await deliver(channel, channelId, battleId, report, targets, qualifiedRoutes, state, serverId, event, detail, {
         eventsApiMs: event.__eventsApiMs,
@@ -1126,6 +1153,7 @@ function createBattleboardIntegration(deps = {}) {
     if (!validDiscordServerId(serverId) || !guildConfig) return;
     const state = getState(guildConfig);
     await flushDeliveryAcks(state);
+    if (onlineWindow && !onlineWindow.isOnline()) return;
     const items = buildTrackedItems(guildConfig);
 
     // A Discord server with no tracking should not consume Vercel/Supabase
