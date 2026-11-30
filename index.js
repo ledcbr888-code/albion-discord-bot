@@ -118,6 +118,8 @@ const ctaModule = require('./cta');
 const { createBattleboardIntegration } = require('./battleboard-integration');
 const { renderGuildSummary } = require('./guild-summary-theme');
 const { buildAutoBattleLinkComponents } = require('./auto-battle-discord-ui');
+const { createAutoBattleOnlineWindow, formatBeforeOnline } = require('./auto-battle-online-window');
+const autoBattleOnlineWindow = createAutoBattleOnlineWindow();
 const { isConfiguredBattleLinkChannel } = require('./battlelink-channel-guard');
 const { createAlbionZvZCapacityQueue, rotateScannerOrder } = require('./albionzvz-capacity-queue');
 const primaryCapacityQueue = createAlbionZvZCapacityQueue();
@@ -3640,7 +3642,7 @@ async function fetchGuildRecentBattles(guildOrConfig, options = {}) {
 
 async function primeAutoBattleHistoryForGuild(configs = autoBattleConfigs) {
     // Initialize a baseline only once per tracker. On restart, keep the prior
-    // baseline so battles that appeared during downtime remain eligible to report.
+    // dedupe history; the online window independently rejects pre-READY battles.
     let added = 0;
     let changed = false;
     const hadHistoricalProcessedIds = processedBattles.size > 0;
@@ -3649,7 +3651,7 @@ async function primeAutoBattleHistoryForGuild(configs = autoBattleConfigs) {
 
         // Existing configs from older versions had no marker. If persisted
         // processed IDs exist, preserve their history instead of re-baselining
-        // and accidentally swallowing fights that happened while the bot was down.
+        // and accidentally swallowing new fights that ended after READY.
         if (typeof config.baselineInitialized !== 'boolean' && hadHistoricalProcessedIds) {
             config.baselineInitialized = true;
             changed = true;
@@ -3750,6 +3752,7 @@ function scheduleAutoBattleDetailRetry(matchId, reason) {
 }
 
 async function checkAutoBattlesForGuild() {
+    if (!autoBattleOnlineWindow.isOnline()) return;
     const scopedDiscordServerId = String(currentGuildId() || '').trim();
     if (scopedDiscordServerId && battleboardPrimaryServerIds.has(scopedDiscordServerId)) return;
     if (!autoBattleConfigs.length) return;
@@ -3763,6 +3766,7 @@ async function checkAutoBattlesForGuild() {
         const rotation = serverRotations.get(scopedDiscordServerId) || 0;
         if (trackers.length) serverRotations.set(scopedDiscordServerId, (rotation + 1) % trackers.length);
         for (const config of rotateScannerOrder(trackers, rotation)) {
+            if (!autoBattleOnlineWindow.isOnline()) break;
             try {
             const trackerScope = getGuildConfig(config.guildId, false);
             const autoTrackedGuilds = Array.isArray(trackerScope?.guilds)
@@ -3900,6 +3904,7 @@ async function checkAutoBattlesForGuild() {
 
             // Process distinct Match IDs from both sources; the shared set prevents a second report.
             for (const latestMatchId of newMatchIds.slice(0, 1000)) {
+                if (!autoBattleOnlineWindow.isOnline()) break;
                 const candidateMetaForId = candidateMeta.get(String(latestMatchId)) || { firstSeenAt: battleListObservedAt, source: 'Official GameInfo Battle API' };
                 const battleListFirstSeenAt = candidateMetaForId.firstSeenAt;
                 let detectionSource = candidateMetaForId.source;
@@ -4023,6 +4028,23 @@ async function checkAutoBattlesForGuild() {
                     continue;
                 }
 
+                // Decide by validated Battle END, not discovery/start time. This also
+                // catches old battles first indexed by the provider after reconnect.
+                const onlineDecision = autoBattleOnlineWindow.classify(officialBattle);
+                if (onlineDecision.status === 'before-online') {
+                    processedBattles.add(String(latestMatchId));
+                    detailRetryStates.delete(String(latestMatchId));
+                    primaryCapacityQueue.clear(pendingQueueScopeKey + ':' + detailKey);
+                    saveData();
+                    console.log(formatBeforeOnline(latestMatchId, onlineDecision));
+                    continue;
+                }
+                if (onlineDecision.status === 'offline') continue;
+                if (onlineDecision.status === 'unknown-end') {
+                    scheduleAutoBattleDetailRetry(latestMatchId, 'Auto-Battle ไม่พบเวลาจบ Battle ที่ยืนยันได้');
+                    continue;
+                }
+
                 const officialGuildNames = officialBattle.guilds
                     ? Object.values(officialBattle.guilds).map(g => g?.name).filter(Boolean)
                     : [];
@@ -4072,6 +4094,8 @@ async function checkAutoBattlesForGuild() {
                         console.warn(`⚠️ Auto-Battle channel unavailable for Match ID ${latestMatchId}; will retry next poll.`);
                         continue;
                     }
+                    // Rendering/channel lookup may span a Gateway reconnect.
+                    autoBattleOnlineWindow.assertEligible(officialBattle);
                     const alertText =
                         `🚨 **BOSS BOT Battleboard Alert!** ตรวจพบไฟต์ใหม่ของ **${config.targetGuild}**\n` +
                         `⚔️ Kills: ${Number(result.totalKills).toLocaleString()}\n` +
@@ -4106,6 +4130,7 @@ async function checkAutoBattlesForGuild() {
                     const sendReportPart = async (payload, partLabel, partNumber) => {
                         const partStartedAt = Date.now();
                         try {
+                            autoBattleOnlineWindow.assertEligible(officialBattle);
                             await channel.send(payload);
                             sentDeliveryParts++;
                             console.log('📨 [Auto-Battle Delivery] MatchID=' + latestMatchId +
@@ -6816,6 +6841,8 @@ async function pollAvaConfiguredChannels() {
 }
 
 client.once('clientReady', async () => {
+    const onlineSince = autoBattleOnlineWindow.ready();
+    console.log('🕒 [Auto-Battle] เริ่มรับ Battle หลังออนไลน์ | OnlineSince=' + new Date(onlineSince).toISOString());
     console.log(`✅ Discord Gateway READY: ${client.user?.tag || client.user?.id || 'bot connected'}`);
     await migrateLegacyDataAfterReady();
     const battleboardIntegration = createBattleboardIntegration({
@@ -6824,6 +6851,7 @@ client.once('clientReady', async () => {
         getGuildConfig,
         saveData,
         onDeliveryRecord: persistReportedBattleRow,
+        autoBattleOnlineWindow,
         buildBattleReportPayload,
         formatFame,
         onServerAvailabilityChange: (serverId, active, details = {}) => {
@@ -6859,7 +6887,7 @@ client.once('clientReady', async () => {
                 }
                 if (changed) {
                     saveData();
-                    console.warn('🧭 [Auto-Battle Source] คง Event backlog ให้ Official API fallback ตรวจต่อ โดยไม่รีเซ็ต baseline' +
+                    console.warn('🧭 [Auto-Battle Source] คงประวัติ dedupe เดิม; ตรวจเฉพาะ Battle ที่ผ่านช่วงออนไลน์ล่าสุด' +
                         ' | Discord Server=' + id);
                 }
             }
@@ -7797,9 +7825,23 @@ client.on('shardError', err => {
         console.error('❌ Discord Gateway shard error:', message, code ? '(รหัส ' + code + ')' : '');
     }
 });
-client.on('shardDisconnect', (event, shardId) => console.error(`⚠️ Discord shard ${shardId} disconnected:`, event?.code || event, event?.reason || ''));
-client.on('shardReconnecting', shardId => console.warn(`⚠️ Discord shard ${shardId} reconnecting`));
-client.on('shardResume', (shardId, replayedEvents) => console.log(`✅ Discord shard ${shardId} resumed; replayed events: ${replayedEvents}`));
+function reopenAutoBattleWindow(shardId) {
+    const onlineSince = autoBattleOnlineWindow.reconnect(shardId);
+    if (onlineSince !== null) console.log('🕒 [Auto-Battle] กลับมาออนไลน์ เริ่มช่วงรับรายงานใหม่ | OnlineSince=' + new Date(onlineSince).toISOString());
+}
+client.on('shardDisconnect', (event, shardId) => {
+    autoBattleOnlineWindow.disconnect(shardId);
+    console.error(`⚠️ Discord shard ${shardId} disconnected:`, event?.code || event, event?.reason || '');
+});
+client.on('shardReconnecting', shardId => {
+    autoBattleOnlineWindow.disconnect(shardId);
+    console.warn(`⚠️ Discord shard ${shardId} reconnecting`);
+});
+client.on('shardResume', (shardId, replayedEvents) => {
+    reopenAutoBattleWindow(shardId);
+    console.log(`✅ Discord shard ${shardId} resumed; replayed events: ${replayedEvents}`);
+});
+client.on('shardReady', shardId => reopenAutoBattleWindow(shardId));
 process.on('unhandledRejection', err => console.error('❌ Unhandled rejection:', err));
 process.on('uncaughtException', err => console.error('❌ Uncaught exception:', err));
 
