@@ -810,7 +810,13 @@ function queueGitHubTrackingSave(content) {
 }
 
 function supabaseHeaders() {
-    return { apikey: SUPABASE_SERVICE_ROLE_KEY, Authorization: 'Bearer ' + SUPABASE_SERVICE_ROLE_KEY, 'Content-Type': 'application/json', Accept: 'application/json', Prefer: 'return=representation' };
+    const headers = { apikey: SUPABASE_SERVICE_ROLE_KEY, 'Content-Type': 'application/json', Accept: 'application/json', Prefer: 'return=representation' };
+    // Modern Supabase secret keys are opaque, not JWTs. Only legacy keys
+    // belong in the Authorization header; keep the existing env var for migration.
+    if (!SUPABASE_SERVICE_ROLE_KEY.startsWith('sb_secret_')) {
+        headers.Authorization = 'Bearer ' + SUPABASE_SERVICE_ROLE_KEY;
+    }
+    return headers;
 }
 async function pullSupabaseTrackingData() {
     if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return false;
