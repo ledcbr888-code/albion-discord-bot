@@ -12,7 +12,6 @@ const {
     ActionRowBuilder,
     ButtonBuilder,
     ButtonStyle,
-    StringSelectMenuBuilder,
     PermissionsBitField
 } = require('discord.js');
 
@@ -5070,7 +5069,7 @@ async function fetchAlternativeAvaMapIndex() {
 }
 
 
-async function getAvaMapSuggestions(ocrCandidates = [], limit = 3) {
+async function getAvaMapSuggestions(ocrCandidates = [], limit = 2) {
     const rawInputs = [...new Set(ocrCandidates.filter(Boolean).map(String).filter(Boolean))];
     const normalizedInputs = rawInputs.map(v => normalizeAvaOcrMapName(v).replace(/\s+/g, '')).filter(Boolean);
     const tolerantInputs = rawInputs.map(v => normalizeAvaLookupTolerant(v)).filter(Boolean);
@@ -5125,18 +5124,14 @@ async function getAvaMapSuggestions(ocrCandidates = [], limit = 3) {
 }
 
 function avaSelectionComponents(guildId, token, suggestions) {
-    const select = new StringSelectMenuBuilder()
-        .setCustomId('ava_select:' + guildId + ':' + token)
-        .setPlaceholder('เลือกชื่อแมพที่ตรงกับรูป')
-        .setMinValues(1)
-        .setMaxValues(1)
-        .addOptions(...suggestions.map((item, index) => ({
-            label: String(item.name).slice(0, 100),
-            value: String(item.name).slice(0, 100),
-            description: ('ความใกล้เคียง ' + Math.round(Number(item.score || 0) * 100) + '% • ตัวเลือกที่ ' + (index + 1)).slice(0, 100)
-        })));
+    const buttons = suggestions.slice(0, 2).map(item =>
+        new ButtonBuilder()
+            .setCustomId('ava_select:' + guildId + ':' + token + ':' + String(item.name))
+            .setLabel(String(item.name).slice(0, 80))
+            .setStyle(ButtonStyle.Primary)
+    );
     return [
-        new ActionRowBuilder().addComponents(select),
+        new ActionRowBuilder().addComponents(...buttons),
         new ActionRowBuilder().addComponents(
             new ButtonBuilder().setCustomId('ava_retry:' + guildId + ':' + token).setLabel('🔄 อ่านรูปใหม่').setStyle(ButtonStyle.Secondary),
             new ButtonBuilder().setCustomId('ava_cancel:' + guildId + ':' + token).setLabel('❌ ยกเลิก').setStyle(ButtonStyle.Danger)
@@ -6187,7 +6182,7 @@ async function processAvaImageMessageInternal(message, fallbackAttachments = [])
         }
 
         const ocrCandidates = [ocr.mapName, ...(ocr.candidates || [])].filter(Boolean);
-        const suggestions = await getAvaMapSuggestions(ocrCandidates, 3);
+        const suggestions = await getAvaMapSuggestions(ocrCandidates, 2);
         const top = suggestions[0];
 
         // Never auto-process here. The user must always choose a real map name
@@ -6203,7 +6198,7 @@ async function processAvaImageMessageInternal(message, fallbackAttachments = [])
             }
 
             if (localAliasSuggestions.length) {
-                suggestions.push(...localAliasSuggestions);
+                suggestions.push(...localAliasSuggestions.slice(0, 2));
             } else {
                 throw new Error(
                     'ไม่สามารถโหลดรายชื่อแมพ Avalon จากฐานข้อมูลจริงได้\n' +
@@ -7065,6 +7060,10 @@ client.on('interactionCreate', async interaction => {
                 return interaction.reply({ content: '🔒 รายการเลือกแมพนี้เป็นของผู้ส่งรูปเท่านั้น', ephemeral: true });
             }
 
+            if (pending.selecting) {
+                return interaction.reply({ content: '⏳ กำลังค้นหาข้อมูลแมพที่เลือกแล้ว', ephemeral: true }).catch(()=>{});
+            }
+
             if (action === 'ava_cancel') {
                 await interaction.update({
                     content: '❌ ยกเลิกการเลือกชื่อแมพ AVA แล้ว',
@@ -7079,7 +7078,7 @@ client.on('interactionCreate', async interaction => {
                 try {
                     const ocr = await detectAvaMapNameFromImage(pending.imageBuffer);
                     const ocrCandidates = [ocr?.mapName, ...(ocr?.candidates || [])].filter(Boolean);
-                    const suggestions = await getAvaMapSuggestions(ocrCandidates, 3);
+                    const suggestions = await getAvaMapSuggestions(ocrCandidates, 2);
 
                     pending.ocrName = ocr?.mapName || pending.ocrName;
                     pending.ocrCandidates = ocrCandidates;
@@ -7109,12 +7108,14 @@ client.on('interactionCreate', async interaction => {
             }
 
             if (action === 'ava_select') {
-                const selectedName = String(interaction.values?.[0] || '').trim();
-                const allowed = pending.suggestions.some(x => String(x.name) === selectedName);
+                const selectedName = String((interaction.isButton() ? parts[3] : interaction.values?.[0]) || '').trim();
+                const allowed = pending.suggestions.slice(0, 2).some(x => String(x.name) === selectedName);
                 if (!selectedName || !allowed) {
                     return interaction.reply({ content: '❌ ตัวเลือกแมพไม่ถูกต้องหรือหมดอายุแล้ว', ephemeral: true }).catch(()=>{});
                 }
 
+                // Claim this selection before any async work to prevent double-click delivery.
+                pending.selecting = true;
                 // Don't delete pending yet - keep it until we succeed, so retry works
                 console.log('🗺️ AVA map selected: guild=' + guildId + ' channel=' + interaction.channelId + ' map=' + selectedName + ' OCR=' + String(pending.ocrName || ''));
 
