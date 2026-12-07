@@ -31,7 +31,8 @@ function makeRuntime(initialFile=null){
     const env={
         fs:fileIO,DATA_FILE:'/data/tracking.json',ensureDataDirectory:()=>true,
         normalizeBotUsageStats:v=>v,normalizeBanditGlobalVotes:v=>v,
-        queueSupabaseTrackingSave:value=>writes.push(['supabase',value]),
+        queueSupabaseTrackingSave:value=>{writes.push(['supabase',value]);return true;},
+        fallbackHistoryBackup:{cancel:()=>{}},
         queueGitHubTrackingSave:value=>writes.push(['github',value]),
         compactSupabaseState:v=>v,githubMirrorPolicy:{shouldMirror:()=>true,markQueued:()=>{}},
         SUPABASE_URL:'https://example.invalid',

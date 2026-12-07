@@ -75,7 +75,7 @@ test('production fallback guard runs before report rendering and rechecks every 
     assert.match(skip,/processedBattles\.add\(String\(latestMatchId\)\)/);
     assert.match(skip,/detailRetryStates\.delete/);
     assert.match(skip,/unknown-end[\s\S]+scheduleAutoBattleDetailRetry/);
-    assert.match(scanner,/autoBattleOnlineWindow\.assertEligible\(officialBattle\);\s*await channel\.send\(payload\)/);
+    assert.match(scanner,/autoBattleOnlineWindow\.assertEligible\(officialBattle\);\s*(?:const sentMessage = )?await channel\.send\(payload\)/);
     assert.match(source,/client\.once\('clientReady', async \(\) => \{\s*const onlineSince = autoBattleOnlineWindow\.ready\(\)/);
     assert.match(source,/client\.on\('shardDisconnect'[\s\S]{0,120}autoBattleOnlineWindow\.disconnect/);
     assert.match(source,/client\.on\('shardReconnecting'[\s\S]{0,120}autoBattleOnlineWindow\.disconnect/);
