@@ -128,6 +128,7 @@ const battleboardPrimaryServerIds = new Set();
 const { createTrackingBackupScheduler, createThrottledSuccessLogger } = require('./tracking-backup-scheduler');
 const { createGitHubMirrorPolicy, createTrafficMeter } = require('./backup-traffic-policy');
 const { createReportedBattlesStore, mergeDeliveredRecords } = require('./reported-battles-store');
+const { createDeferredHistoryBackup, queueFallbackSent, createFallbackDeliveryOutbox } = require('./fallback-delivery-persistence');
 let Fuse; try { Fuse = require('fuse.js'); } catch(e) { console.warn('fuse.js not installed, using fallback'); }
 
 const BANDIT_SERIF_FONT = '/usr/share/fonts/truetype/noto/NotoSerifDisplay-Black.ttf';
@@ -294,6 +295,24 @@ async function persistReportedBattleRow(serverId, record) {
         if (emergencyMirrorDue) lastRowFailureMirrorAt = now;
         saveData({ legacyFull: true, forceGitHubSnapshot: emergencyMirrorDue });
     }
+}
+const fallbackHistoryBackup = createDeferredHistoryBackup({
+    enabled: () => BOT_COMPACT_SNAPSHOT_ENABLED && reportedBattlesStoreReady && supabasePersistenceReady,
+    saveLocal: () => saveData({ transientOnly: true }),
+    saveRemote: () => saveData(),
+});
+const fallbackDeliveryOutbox = createFallbackDeliveryOutbox({
+    isReady: () => reportedBattlesStoreReady && !!reportedBattlesStore,
+    getConfigs: getAllGuildConfigs,
+    getConfig: serverId => getGuildConfig(serverId, false),
+    writeRow: (serverId, record) => reportedBattlesStore.save(serverId, record),
+    saveState: () => saveData(),
+    onSuccess: (serverId, record) => console.log('💾 [Fallback Delivery Rows] saved | server=' + serverId + ' | battle=' + record.battleId),
+    onError: (serverId, record, error) => console.warn('⚠️ [Fallback Delivery Rows] pending retry | server=' + serverId + ' | battle=' + record.battleId + ' | Error=' + String(error?.response?.status || error?.code || 'write failed')),
+});
+function flushFallbackDeliveryRows() {
+    void fallbackDeliveryOutbox.flush().catch(error =>
+        console.warn('⚠️ [Fallback Delivery Rows] drain failed | Error=' + String(error?.code || 'retry pending')));
 }
 const logSupabaseBackupSuccess = createThrottledSuccessLogger('Supabase', {
     intervalMs: TRACKING_BACKUP_SUCCESS_LOG_INTERVAL_MS
@@ -724,7 +743,7 @@ function saveData(options = {}) {
         // Keep local crash diagnostics fresh, but don't upload a full 0.5–1 MB snapshot
         // for heartbeat, an unchanged polling snapshot or its log timestamp.
         if (!transientOnly && !skipSupabase && SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY && supabasePersistenceReady) {
-            queueSupabaseTrackingSave(legacyFull ? payload : compactSupabaseState(payload));
+            if (queueSupabaseTrackingSave(legacyFull ? payload : compactSupabaseState(payload))) fallbackHistoryBackup.cancel();
         }
         if (!transientOnly && GITHUB_DATA_TOKEN && GITHUB_DATA_REPO && githubPersistenceReady &&
             githubMirrorPolicy.shouldMirror(payload, { force: forceGitHubSnapshot })) {
@@ -859,11 +878,13 @@ async function pullSupabaseTrackingData() {
     }
 }
 function queueSupabaseTrackingSave(content) {
-    if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !supabasePersistenceReady) return;
+    if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !supabasePersistenceReady) return false;
     try {
         supabaseTrackingBackupScheduler.enqueue(content);
+        return true;
     } catch (err) {
         console.error('❌ Refusing to queue invalid Supabase tracking backup:', err.message);
+        return false;
     }
 }
 async function initializeTrackingPersistence() {
@@ -4027,7 +4048,7 @@ async function checkAutoBattlesForGuild() {
                     Date.now() - battleTimeMs > maxAutoBattleAgeMs) {
                     processedBattles.add(String(latestMatchId));
                     detailRetryStates.delete(String(latestMatchId));
-                    saveData();
+                    fallbackHistoryBackup.defer();
                     const ageHours = Math.floor((Date.now() - battleTimeMs) / (60 * 60 * 1000));
                     console.log(`⏭️ Skip stale Auto-Battle Match ID ${latestMatchId} for ${config.targetGuild}: battle is ${ageHours}h old (limit 24h); marked as handled.`);
                     continue;
@@ -4040,7 +4061,7 @@ async function checkAutoBattlesForGuild() {
                     processedBattles.add(String(latestMatchId));
                     detailRetryStates.delete(String(latestMatchId));
                     primaryCapacityQueue.clear(pendingQueueScopeKey + ':' + detailKey);
-                    saveData();
+                    fallbackHistoryBackup.defer();
                     console.log(formatBeforeOnline(latestMatchId, onlineDecision));
                     continue;
                 }
@@ -4068,7 +4089,7 @@ async function checkAutoBattlesForGuild() {
                     if (!matchesAnyTrackedTarget) {
                         processedBattles.add(String(latestMatchId));
                         detailRetryStates.delete(String(latestMatchId));
-                        saveData();
+                        fallbackHistoryBackup.defer();
                         console.log('⏭️ Skip Match ' + latestMatchId + ': ไม่มีกิลด์ตรงกับ Auto-Battle Tracker ที่ตั้งค่าไว้; ทำเครื่องหมายว่าตรวจแล้ว');
                     } else detailRetryStates.delete(String(latestMatchId));
                     continue;
@@ -4093,6 +4114,7 @@ async function checkAutoBattlesForGuild() {
                 const officialPlayerCountForLog = getApiPlayers(officialBattle).length;
                 // min_frames is the minimum total Fame from tracked players/
                 // tracked guild members. Kills and Deaths are report statistics.
+                let confirmedDelivery = null;
                 if (result.totalFame >= checkValue) {
                     const channel = await client.channels.fetch(config.channelId).catch(() => null);
                     if (!channel || typeof channel.send !== 'function') {
@@ -4113,6 +4135,7 @@ async function checkAutoBattlesForGuild() {
                     const totalDeliveryParts = 1 + reportFiles.length;
                     const sendStartedAt = Date.now();
                     let sentDeliveryParts = 0;
+                    const deliveryMessageIds = [];
 
                     const formatBattleDelayAt = (atMs, label) => {
                         if (Number.isFinite(battleTimeMs) && battleTimeMs > 0) {
@@ -4136,8 +4159,9 @@ async function checkAutoBattlesForGuild() {
                         const partStartedAt = Date.now();
                         try {
                             autoBattleOnlineWindow.assertEligible(officialBattle);
-                            await channel.send(payload);
+                            const sentMessage = await channel.send(payload);
                             sentDeliveryParts++;
+                            if (sentMessage?.id) deliveryMessageIds.push(String(sentMessage.id));
                             console.log('📨 [Auto-Battle Delivery] MatchID=' + latestMatchId +
                                 ' | ส่วนที่=' + partLabel +
                                 ' | ผลลัพธ์=ส่งสำเร็จ' +
@@ -4180,6 +4204,14 @@ async function checkAutoBattlesForGuild() {
                     }
 
                     const reportSentAtMs = Date.now();
+                    confirmedDelivery = {
+                        key: String(latestMatchId) + ':' + String(config.channelId),
+                        battleId: String(latestMatchId), channelId: String(config.channelId),
+                        status: 'sent', sentAt: new Date(reportSentAtMs).toISOString(),
+                        partsSent: sentDeliveryParts, partsTotal: totalDeliveryParts,
+                        messageIds: deliveryMessageIds, totalFame: Number(result.totalFame || 0),
+                        detailSource, targets: [config.targetGuild].filter(Boolean),
+                    };
                     let delayText = '';
                     if (Number.isFinite(battleTimeMs) && battleTimeMs > 0) {
                         delayText = ' | ⏱️ ดีเลย์รวมตั้งแต่เริ่มไฟต์จนส่งรายงาน=' +
@@ -4217,7 +4249,17 @@ async function checkAutoBattlesForGuild() {
                         ' | เวลาประมวลผลหลังพบครั้งแรก=' + Math.max(0, decisionAt - battleListFirstSeenAt) + 'ms; marking handled after validated detail.');
                 }
                 processedBattles.add(String(latestMatchId));
-                saveData();                } catch (e) {
+                if (confirmedDelivery) {
+                    const queued = reportedBattlesStoreReady && queueFallbackSent(
+                        getGuildConfig(scopedDiscordServerId || config.guildId, false), confirmedDelivery);
+                    // Confirmed sends retain the normal backup cadence. A failed row
+                    // write stays in the compact snapshot outbox for a later retry.
+                    saveData();
+                    if (queued) flushFallbackDeliveryRows();
+                } else {
+                    fallbackHistoryBackup.defer();
+                }
+                } catch (e) {
                     scheduleAutoBattleDetailRetry(latestMatchId, 'ประมวลผลข้อมูล Battle ไม่สำเร็จ: ' + String(e?.message || e));
                     console.error('❌ Auto-Battle Error on Match ID ' + latestMatchId + ' for guild ' + config.targetGuild + ':', e.message);
                 }
@@ -6846,6 +6888,11 @@ client.once('clientReady', async () => {
     console.log('🕒 [Auto-Battle] เริ่มรับ Battle หลังออนไลน์ | OnlineSince=' + new Date(onlineSince).toISOString());
     console.log(`✅ Discord Gateway READY: ${client.user?.tag || client.user?.id || 'bot connected'}`);
     await migrateLegacyDataAfterReady();
+    if (reportedBattlesStoreReady) {
+        flushFallbackDeliveryRows();
+        const fallbackDeliveryRetryTimer = setInterval(flushFallbackDeliveryRows, 60 * 1000);
+        fallbackDeliveryRetryTimer.unref?.();
+    }
     const battleboardIntegration = createBattleboardIntegration({
         client,
         getAllGuildConfigs,
